@@ -1,0 +1,6 @@
+[
+  {"board_id": 1, "color_code": "GLAZE-A1", "lab": [50.0, 26.0, 19.0]},
+  {"board_id": 2, "color_code": "GLAZE-B2", "lab": [55.0, -8.0, 31.0]},
+  {"board_id": 3, "color_code": "GLAZE-C3", "lab": [42.0, 12.0, -24.0]},
+  {"board_id": 4, "color_code": "GLAZE-D4", "lab": [63.0, 34.0, 6.0]}
+]

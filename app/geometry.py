@@ -12,7 +12,7 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -27,6 +27,16 @@ class TransitionSpec:
     new_color_code: str
     witness: List[float]
     verified: bool
+
+
+@dataclass
+class LpCounter:
+    """统计线性规划（linprog）实际调用次数，用于对照缓存命中效果。"""
+
+    calls: int = 0
+
+    def tick(self) -> None:
+        self.calls += 1
 
 
 def nearest_board(point: np.ndarray, coords: np.ndarray) -> int:
@@ -68,8 +78,28 @@ def _box_constraints(box: List[List[float]]) -> Tuple[np.ndarray, np.ndarray]:
     return np.asarray(rows, dtype=float), np.asarray(rhs, dtype=float)
 
 
+def _lp(
+    aub: np.ndarray,
+    bub: np.ndarray,
+    box: List[List[float]],
+    counter: Optional[LpCounter],
+):
+    if counter is not None:
+        counter.tick()
+    return linprog(
+        c=np.zeros(3),
+        A_ub=aub,
+        b_ub=bub,
+        bounds=[(lo, hi) for lo, hi in box],
+        method="highs",
+    )
+
+
 def _feasible(
-    aub: np.ndarray, bub: np.ndarray, box: List[List[float]]
+    aub: np.ndarray,
+    bub: np.ndarray,
+    box: List[List[float]],
+    counter: Optional[LpCounter] = None,
 ) -> Optional[np.ndarray]:
     """求线性规划可行点；不可行返回 None。"""
     if aub.size == 0:
@@ -79,13 +109,7 @@ def _feasible(
         a_box, b_box = _box_constraints(box)
         aub = np.vstack([aub, a_box])
         bub = np.concatenate([bub, b_box])
-    res = linprog(
-        c=np.zeros(3),
-        A_ub=aub,
-        b_ub=bub,
-        bounds=[(lo, hi) for lo, hi in box],
-        method="highs",
-    )
+    res = _lp(aub=aub, bub=bub, box=box, counter=counter)
     if res.status == 0 and res.x is not None:
         return res.x
     if res.status == 2:
@@ -99,6 +123,7 @@ def _strict_feasible_voronoi(
     b_vor: np.ndarray,
     box: List[List[float]],
     tol: float = 1e-9,
+    counter: Optional[LpCounter] = None,
 ) -> Optional[np.ndarray]:
     """求归属约束的严格内点。
 
@@ -115,18 +140,138 @@ def _strict_feasible_voronoi(
     a_box, b_box = _box_constraints(box)
     aub = np.vstack([a_vor, a_box])
     bub = np.concatenate([b_vor - eps_r, b_box])
-    res = linprog(
-        c=np.zeros(3),
-        A_ub=aub,
-        b_ub=bub,
-        bounds=[(lo, hi) for lo, hi in box],
-        method="highs",
-    )
+    res = _lp(aub=aub, bub=bub, box=box, counter=counter)
     if res.status == 0 and res.x is not None:
         return res.x
     if res.status == 2:
         return None
     raise RuntimeError(f"严格可行 LP 异常状态 {res.status}: {res.message}")
+
+
+@dataclass(frozen=True)
+class PairCheck:
+    """一对 (旧板 i, 新板 j) 在某个盒子内的判定结果。
+
+    feasible=False 表示该组合在盒内没有严格内点（实际不可能发生）。
+    可行时 witness 为复核坐标；color_changed 表示这一对是否构成色号变化。
+    """
+
+    feasible: bool
+    color_changed: bool
+    old_board_id: int
+    new_board_id: int
+    old_color_code: str
+    new_color_code: str
+    witness: Optional[List[float]] = None
+    proven_infeasible: bool = False
+
+
+def _centralize(
+    point: np.ndarray,
+    a_vor: np.ndarray,
+    b_vor: np.ndarray,
+    box: List[List[float]],
+    tol: float = 1e-9,
+) -> np.ndarray:
+    """把严格内点尽量移向盒子中心（不额外调用线性规划）。
+
+    复核坐标越靠近区间内部，后续收窄区间时越可能仍然落在新区间里，
+    从而直接复用。移动量按每条严格约束的剩余余量解析求出，保持所有
+    归属约束仍有严格正余量；超出盒子的部分截断在盒内。
+    """
+    center = np.array([0.5 * (lo + hi) for lo, hi in box], dtype=float)
+    direction = center - point
+    if not np.any(direction):
+        return point
+    t = 1.0
+    if a_vor.size:
+        eps = tol * np.maximum(1.0, np.abs(b_vor))
+        slack = (b_vor - eps) - a_vor @ point
+        ad = a_vor @ direction
+        increasing = ad > 0
+        if np.any(increasing):
+            t = min(t, float(np.min(slack[increasing] / ad[increasing])))
+    for k in range(3):
+        if direction[k] > 0:
+            t = min(t, (box[k][1] - point[k]) / direction[k])
+        elif direction[k] < 0:
+            t = min(t, (box[k][0] - point[k]) / direction[k])
+    t = max(0.0, min(1.0, t))
+    if t <= 0:
+        return point
+    return point + t * direction
+
+
+def check_pair(
+    i: int,
+    j: int,
+    box: List[List[float]],
+    old_coords: np.ndarray,
+    old_ids: List[int],
+    old_codes: List[str],
+    new_coords: np.ndarray,
+    new_ids: List[int],
+    new_codes: List[str],
+    counter: Optional[LpCounter] = None,
+) -> PairCheck:
+    """判定盒内是否存在旧归属 i、新归属 j 的点，并给出区间内复核坐标。"""
+    color_changed = old_codes[i] != new_codes[j]
+    base = PairCheck(
+        feasible=False,
+        color_changed=color_changed,
+        old_board_id=old_ids[i],
+        new_board_id=new_ids[j],
+        old_color_code=old_codes[i],
+        new_color_code=new_codes[j],
+    )
+    if i == j and not color_changed:
+        return base  # 同板且色号未变，不构成换号
+
+    box_a, box_b = _box_constraints(box)
+    a_old, b_old = _assignment_constraints(old_coords[i], old_coords, i)
+    a_new, b_new = _assignment_constraints(new_coords[j], new_coords, j)
+    a_vor = np.vstack([x for x in (a_old, a_new) if x.size])
+    b_vor = np.concatenate([x for x in (b_old, b_new) if x.size])
+
+    # 先求普通可行点快速排除空区域，再求严格内点处理等距平局
+    aub = np.vstack([a_vor, box_a]) if a_vor.size else box_a
+    bub = np.concatenate([b_vor, box_b]) if b_vor.size else box_b
+    if _feasible(aub, bub, box, counter) is None:
+        # 线性规划证明盒内无解：该组合在任何更小的盒内也无解
+        return replace(base, proven_infeasible=True)
+
+    point = _strict_feasible_voronoi(a_vor, b_vor, box, counter=counter)
+    if point is None:
+        # 仅在等距平局面上“可行”，与编号小者平局规则矛盾，实际不发生；
+        # 可行域无内点，更小的盒同样无内点，可视为已证明
+        return replace(base, proven_infeasible=True)
+
+    old_pick = nearest_board(point, old_coords)
+    new_pick = nearest_board(point, new_coords)
+    if not (old_pick == i and new_pick == j):
+        # 数值边界上的偶发偏差，保守跳过该组合；未证明不可行，不标记
+        return base
+
+    raw_witness = [
+        float(min(max(point[k], box[k][0]), box[k][1])) for k in range(3)
+    ]
+    centered = _centralize(point, a_vor, b_vor, box)
+    witness = [float(min(max(centered[k], box[k][0]), box[k][1])) for k in range(3)]
+    if (
+        nearest_board(np.asarray(witness), old_coords) != i
+        or nearest_board(np.asarray(witness), new_coords) != j
+    ):
+        # 居中后落到平局面：退回未居中的内点
+        witness = raw_witness
+    return PairCheck(
+        feasible=True,
+        color_changed=color_changed,
+        old_board_id=old_ids[i],
+        new_board_id=new_ids[j],
+        old_color_code=old_codes[i],
+        new_color_code=new_codes[j],
+        witness=witness,
+    )
 
 
 def analyze_box(
@@ -137,66 +282,39 @@ def analyze_box(
     new_coords: np.ndarray,
     new_ids: List[int],
     new_codes: List[str],
+    counter: Optional[LpCounter] = None,
 ) -> List[TransitionSpec]:
     """枚举闭区间内所有可能的 (旧板 -> 新板) 归属变化，仅保留色号不同的变化。
 
     coords/ids/codes 的下标一一对应，且 ids 已按 board_id 升序排列。
     """
-    box_a, box_b = _box_constraints(box)
-
     seen: Dict[Tuple[str, str], TransitionSpec] = {}
     n = old_coords.shape[0]
 
-    old_regions = [
-        _assignment_constraints(old_coords[i], old_coords, i) for i in range(n)
-    ]
-    new_regions = [
-        _assignment_constraints(new_coords[j], new_coords, j) for j in range(n)
-    ]
-
     for i in range(n):
-        a_old, b_old = old_regions[i]
         for j in range(n):
-            if i == j and old_codes[i] == new_codes[j]:
-                continue  # 同板且色号未变，不构成换号
-            a_new, b_new = new_regions[j]
-            a_vor = np.vstack([x for x in (a_old, a_new) if x.size])
-            b_vor = np.concatenate([x for x in (b_old, b_new) if x.size])
-
-            # 先求普通可行点快速排除空区域，再求严格内点处理等距平局
-            aub = np.vstack([a_vor, box_a]) if a_vor.size else box_a
-            bub = (
-                np.concatenate([b_vor, box_b]) if b_vor.size else box_b
+            check = check_pair(
+                i,
+                j,
+                box,
+                old_coords,
+                old_ids,
+                old_codes,
+                new_coords,
+                new_ids,
+                new_codes,
+                counter,
             )
-            if _feasible(aub, bub, box) is None:
+            if not (check.feasible and check.color_changed):
                 continue
-
-            point = _strict_feasible_voronoi(a_vor, b_vor, box)
-            if point is None:
-                # 仅在等距平局面上“可行”，与编号小者平局规则矛盾，实际不发生
-                continue
-
-            old_pick = nearest_board(point, old_coords)
-            new_pick = nearest_board(point, new_coords)
-            if not (old_pick == i and new_pick == j):
-                # 数值边界上的偶发偏差，保守跳过该组合
-                continue
-
-            if old_codes[i] == new_codes[j]:
-                continue  # 板变了但色号相同，不属于色号变化
-
-            key = (old_codes[i], new_codes[j])
+            key = (check.old_color_code, check.new_color_code)
             if key not in seen:
-                # 夹回盒子，消除求解器数值漂移
-                witness = [
-                    float(min(max(point[k], box[k][0]), box[k][1])) for k in range(3)
-                ]
                 seen[key] = TransitionSpec(
-                    old_board_id=old_ids[i],
-                    new_board_id=new_ids[j],
-                    old_color_code=old_codes[i],
-                    new_color_code=new_codes[j],
-                    witness=witness,
+                    old_board_id=check.old_board_id,
+                    new_board_id=check.new_board_id,
+                    old_color_code=check.old_color_code,
+                    new_color_code=check.new_color_code,
+                    witness=list(check.witness or []),
                     verified=True,
                 )
 

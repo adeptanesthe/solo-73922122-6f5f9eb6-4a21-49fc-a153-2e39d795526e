@@ -14,11 +14,11 @@ from .models import (
     TrialRequest,
     TrialResult,
 )
-from .store import Board, Sample, Store
+from .store import Board, RetryRequired, Sample, Store
 
 app = FastAPI(
     title="釉面质检标准色板换板 API",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "登记 2~16 块参考色板与在用色样 Lab 闭区间；试换只改一块板坐标，"
         "用线性规划枚举区间内所有可能的色号变化（不逐点采样）；"
@@ -56,6 +56,10 @@ def _trial_out(t) -> TrialResult:
         can_confirm=t.can_confirm,
         status=t.status,
         created_after_revision=t.created_after_revision,
+        reference_trial_id=t.reference_trial_id,
+        lp_calls=t.lp_calls,
+        reused_witnesses=t.reused_witnesses,
+        skipped_pairs=t.skipped_pairs,
     )
 
 
@@ -146,6 +150,8 @@ def create_trial(payload: TrialRequest) -> TrialResult:
         )
     except KeyError as e:
         raise HTTPException(404, str(e).strip("'"))
+    except RetryRequired as e:
+        raise HTTPException(409, str(e))
     except ValueError as e:
         raise HTTPException(422, str(e))
     return _trial_out(trial)

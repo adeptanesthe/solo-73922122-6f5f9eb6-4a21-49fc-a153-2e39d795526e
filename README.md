@@ -16,6 +16,34 @@
 - 确认失败不修改板库，沿用现用板库。
 - 板库或区间任何更新都会推进版本号，`active` 试算标记为 `discarded`，确认时
   再次校验版本，旧试算一律作废需重新试换。
+- 求解在锁外进行：求解期间仍可登记板库/色样；若登记推进了版本号，本次试算
+  不登记并返回 HTTP 409，提示重试。
+
+## 区间收窄后的增量试算
+
+`POST /trials` 开算时以“最近一次成功登记的试算”为参照，参考其逐件色样的判定
+记录。只有同时满足以下条件才启用增量复用，否则按现有规则完整求解：
+
+- 参照就是最近一次登记的那次试算（允许它已被后续登记标为 `discarded`）；
+- 板库完全没变（编号、色号、坐标都相同）；
+- 试换参数完全没变（同一块板、同一新坐标、同一新色号）。
+
+对每件色样：
+
+- 若当前区间**未被参照区间完全包含**（区间放宽、平移或新增色样），该件完整求解；
+- 若当前区间包含于参照区间，则按板对 `(旧板, 新板)` 复用：
+  - 参照中已判定不可行的板对，新盒更小仍不可行，**直接跳过**；
+  - 参照中可行且复核坐标仍落在当前区间内的，**直接沿用坐标**；
+  - 参照中可行但复核坐标落到区间外的，只有当该对构成色号变化时才**重新做
+    线性规划**；色号未变的板对不需要复核坐标，直接跳过。
+- 所有换号按 `(旧色号, 新色号)` 跨色样去重；返回的复核坐标保证落在该色样
+  **当前**区间内，并再次按最近板 + 编号平局规则复核。
+- 试算响应新增 `reference_trial_id`（参照的试算，无参照为 `null`）、`lp_calls`
+  （本次实际线性规划调用次数）、`reused_witnesses`、`skipped_pairs`，便于对照
+  收窄前后的开销。
+
+完整求解一件 N 块板的色样最多调用 `2 * N * (N - 1)` 次线性规划（每对先判可行、
+再求严格内点）；收窄后通常只剩少量“失去复核坐标且构成换号”的板对需要重算。
 
 ## 启动（Docker Compose）
 
@@ -33,11 +61,17 @@ BASE=http://localhost:8000
 curl -s -X PUT $BASE/boards -H 'Content-Type: application/json' \
   -d @examples/boards.json
 
-# 2. 登记在用色样的 Lab 闭区间
+# 2. 登记在用色样的 Lab 闭区间（宽区间）
 curl -s -X PUT $BASE/samples -H 'Content-Type: application/json' \
-  -d @examples/samples.json
+  -d @examples/samples_wide.json
 
-# 3a. 试换（会引起换号的移动）
+# 3a. 试换（会引起换号的移动；宽区间下完整求解）
+curl -s -X POST $BASE/trials -H 'Content-Type: application/json' \
+  -d @examples/trial_change.json
+
+# 3a-2. 收窄区间后用同样的试换再算：参照上次试算，仅补算失去复核坐标的板对
+curl -s -X PUT $BASE/samples -H 'Content-Type: application/json' \
+  -d @examples/samples_narrow.json
 curl -s -X POST $BASE/trials -H 'Content-Type: application/json' \
   -d @examples/trial_change.json
 
@@ -68,11 +102,16 @@ curl -s -X POST $BASE/trials/<id>/confirm
 
 数据保存在进程内存中，重启即清空（本版无持久化，见“待完成事项”）。
 
+`examples/demo.sh` 会依次完成：宽区间试换 → 收窄区间再试换 → 对照两次
+`lp_calls` → 安全试换并确认生效。
+
 ## 本地开发 / 测试
 
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt pytest httpx
 pytest -q
+python tests/fuzz_geometry.py       # LP 与细网格真值交叉核对
+python tests/fuzz_incremental.py    # 增量复用与完整求解逐项一致
 uvicorn app.main:app --reload
 ```

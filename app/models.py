@@ -101,6 +101,18 @@ class TrialResult(BaseModel):
     can_confirm: bool = Field(..., description="整个闭区间都不会换号才为 true")
     status: str = Field(..., description="active / confirmed / applied / discarded")
     created_after_revision: int
+    reference_trial_id: Optional[int] = Field(
+        None,
+        description="本次试算参照的最近一次成功登记试算；无参照时为 null（完整求解）",
+    )
+    lp_calls: int = Field(..., description="本次求解实际调用线性规划的次数")
+    reused_witnesses: int = Field(
+        0, description="直接沿用上次复核坐标的色号变化板对数（仅区间收窄时）"
+    )
+    skipped_pairs: int = Field(
+        0,
+        description="依据上次试算直接跳过、未调用线性规划的板对数（仅区间收窄时）",
+    )
 
 
 class ConfirmResponse(BaseModel):

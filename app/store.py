@@ -3,11 +3,16 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
-import numpy as np
+from .geometry import TransitionSpec
+from .solver import SampleAnalysis, solve_samples
 
-from .geometry import TransitionSpec, analyze_box
+BoardSignature = Tuple[Tuple[int, str, Tuple[float, float, float]], ...]
+
+
+class RetryRequired(Exception):
+    """求解期间板库或色样被更新：本次试算不登记，需要重试。"""
 
 
 @dataclass
@@ -33,6 +38,19 @@ class Trial:
     can_confirm: bool
     created_after_revision: int
     status: str = "active"  # active / confirmed(=applied) / discarded
+    board_signature: BoardSignature = ()
+    analyses: Dict[str, SampleAnalysis] = field(default_factory=dict)
+    lp_calls: int = 0
+    reference_trial_id: Optional[int] = None
+    reused_witnesses: int = 0
+    skipped_pairs: int = 0
+
+
+def _signature(boards: List[Board]) -> BoardSignature:
+    return tuple(
+        (b.board_id, b.color_code, (float(b.lab[0]), float(b.lab[1]), float(b.lab[2])))
+        for b in boards
+    )
 
 
 class Store:
@@ -112,6 +130,8 @@ class Store:
     def create_trial(
         self, board_id: int, new_lab: List[float], new_color_code: Optional[str]
     ) -> Trial:
+        # 快照在锁内完成，线性规划在锁外执行：求解期间允许登记板库/色样，
+        # 但一旦登记推进了版本号，本次求解结果就不再登记，需调用方重试。
         with self._lock:
             if not 2 <= len(self._boards) <= 16:
                 raise ValueError(
@@ -122,65 +142,92 @@ class Store:
             if not self._samples:
                 raise ValueError("尚未登记任何在用色样区间，无法评估试换")
 
-            ordered_ids = sorted(self._boards)
-            old_coords = np.array(
-                [self._boards[i].lab for i in ordered_ids], dtype=float
-            )
-            old_codes = [self._boards[i].color_code for i in ordered_ids]
-
-            new_boards = {
-                i: Board(
-                    board_id=i,
-                    color_code=(
-                        new_color_code
-                        if new_color_code is not None
-                        else self._boards[i].color_code
-                    ),
-                    lab=list(new_lab) if i == board_id else list(self._boards[i].lab),
-                )
-                for i in ordered_ids
+            boards = [
+                Board(b.board_id, b.color_code, list(b.lab))
+                for b in self.list_boards()
+            ]
+            samples = {
+                s.sample_id: [list(axis) for axis in s.box]
+                for s in self._samples.values()
             }
-            new_coords = np.array(
-                [new_boards[i].lab for i in ordered_ids], dtype=float
+            revision = self._revision
+            signature = _signature(boards)
+            reference = self._latest_reference_locked(
+                board_id, new_lab, new_color_code, signature
             )
-            new_codes = [new_boards[i].color_code for i in ordered_ids]
+            prior_analyses = dict(reference.analyses) if reference else None
+            reference_id = reference.trial_id if reference else None
 
-            all_transitions: List[TransitionSpec] = []
-            for sample in self._samples.values():
-                all_transitions.extend(
-                    analyze_box(
-                        sample.box,
-                        old_coords,
-                        ordered_ids,
-                        old_codes,
-                        new_coords,
-                        ordered_ids,
-                        new_codes,
-                    )
+        effective_code = (
+            new_color_code
+            if new_color_code is not None
+            else next(b.color_code for b in boards if b.board_id == board_id)
+        )
+        result = solve_samples(
+            [(b.board_id, b.color_code, tuple(b.lab)) for b in boards],
+            samples,
+            board_id,
+            new_lab,
+            effective_code,
+            prior_analyses,
+        )
+
+        with self._lock:
+            if self._revision != revision:
+                raise RetryRequired(
+                    "求解期间板库或色样有更新，本次试算未登记，请重试"
                 )
-
-            # 跨色样去重：同一 (旧色号, 新色号) 只保留一个复核坐标
-            dedup: Dict[tuple, TransitionSpec] = {}
-            for tr in all_transitions:
-                key = (tr.old_color_code, tr.new_color_code)
-                if key not in dedup:
-                    dedup[key] = tr
-            transitions = sorted(
-                dedup.values(), key=lambda t: (t.old_color_code, t.new_color_code)
-            )
-
             trial = Trial(
                 trial_id=self._next_trial_id,
                 board_id=board_id,
                 new_lab=list(new_lab),
-                new_color_code=new_boards[board_id].color_code,
-                transitions=transitions,
-                can_confirm=not transitions,
+                new_color_code=effective_code,
+                transitions=result.transitions,
+                can_confirm=not result.transitions,
                 created_after_revision=self._revision,
+                board_signature=signature,
+                analyses=result.analyses,
+                lp_calls=result.lp_calls,
+                reference_trial_id=reference_id,
+                reused_witnesses=result.reused_witnesses,
+                skipped_pairs=result.skipped_pairs,
             )
             self._next_trial_id += 1
             self._trials[trial.trial_id] = trial
             return trial
+
+    def _latest_reference_locked(
+        self,
+        board_id: int,
+        new_lab: List[float],
+        new_color_code: Optional[str],
+        signature: BoardSignature,
+    ) -> Optional[Trial]:
+        """按下述规则找参照试算；不满足则返回 None（本次完整求解）。
+
+        1. 参照必须是最近一次成功登记的试算（登记之后若又有试算，它就不再
+           “最近”，也不作参照），允许它已被后续登记标记为 discarded；
+        2. 板库必须与当时完全一致（编号、色号、坐标）；
+        3. 试换参数必须一致（同一块板、同一新坐标、同一新色号）。
+        满足时其逐件判定记录仍成立，可用于色样区间收窄后的增量复用。
+        """
+        if not self._trials:
+            return None
+        last = self._trials[max(self._trials)]
+        if last.board_signature != signature:
+            return None
+        if last.board_id != board_id:
+            return None
+        if [float(x) for x in last.new_lab] != [float(x) for x in new_lab]:
+            return None
+        effective = (
+            new_color_code
+            if new_color_code is not None
+            else self._boards[board_id].color_code
+        )
+        if last.new_color_code != effective:
+            return None
+        return last
 
     # ---------- 确认 ----------
     def confirm_trial(self, trial_id: int) -> Trial:
